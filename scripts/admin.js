@@ -8,15 +8,12 @@
 
 const path = require('path');
 const readline = require('readline');
-const { execFile } = require('child_process');
-const { promisify } = require('util');
 require('dotenv').config();
-
-const execFileAsync = promisify(execFile);
 
 const Database = require('../server/database');
 const TokenQuotaManager = require('../server/tokenQuotaManager');
 const WorkspaceManager = require('../server/workspaceManager');
+const AgentManager = require('../server/agentManager');
 
 const dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'multiuser.db');
 const workspaceBase = process.env.WORKSPACE_BASE || path.join(process.env.HOME, '.openclaw/multiuser-workspaces');
@@ -24,6 +21,7 @@ const workspaceBase = process.env.WORKSPACE_BASE || path.join(process.env.HOME, 
 const db = new Database(dbPath);
 const quota = new TokenQuotaManager(db);
 const workspace = new WorkspaceManager(workspaceBase);
+const agentManager = new AgentManager({ workspaceBase });
 
 const rl = readline.createInterface({
   input: process.stdin,
@@ -215,12 +213,8 @@ async function deleteUser() {
 
   const agentId = user.agent_id || `user_${id}`;
 
-  try {
-    await execFileAsync('openclaw', ['agents', 'delete', agentId], { timeout: 15000 });
-    console.log(`  ✓ OpenClaw Agent "${agentId}" 已删除`);
-  } catch (e) {
-    console.log(`  ⚠ OpenClaw Agent "${agentId}" 删除失败 (可能不存在): ${e.message}`);
-  }
+  await agentManager.deleteAgent(agentId);
+  console.log(`  ✓ OpenClaw Agent "${agentId}" 已删除 (CLI + config + state)`);
 
   await workspace.delete(id);
   db.deleteUser(id);
