@@ -2,11 +2,16 @@
  * Agent Manager
  *
  * Manages OpenClaw agent lifecycle (per-tenant independent agents)
- * by shelling out to the `openclaw` CLI, then verifying / fixing
- * the resulting openclaw.json entries directly.
+ * by shelling out to the `openclaw` CLI.
  *
- * The CLI operates on the local config (~/.openclaw/openclaw.json).
- * Gateway URL/token are configured there, not passed per-command.
+ * Key design decisions:
+ * - Uses configurable binary path (OPENCLAW_BIN) because PM2's daemon
+ *   environment has a stripped-down PATH that may not include openclaw.
+ * - Passes explicit HOME to child processes so the CLI finds its config.
+ * - After CLI operations, verifies / patches openclaw.json directly as
+ *   a safety net against CLI quirks.
+ * - Cleans up default workspace-{agentId} directories that the CLI may
+ *   create alongside the --workspace target.
  */
 
 const path = require('path');
@@ -22,28 +27,45 @@ const EXEC_TIMEOUT = 30000;
 class AgentManager {
   constructor(config) {
     this.workspaceBase = config.workspaceBase || '~/.openclaw/multiuser-workspaces';
+    this.openclawBin = config.openclawBin || 'openclaw';
+    this.openclawHome = path.join(process.env.HOME || '/root', '.openclaw');
     this.config = new OpenClawConfig();
+
+    this.execEnv = {
+      ...process.env,
+      HOME: process.env.HOME || '/root',
+    };
+  }
+
+  _cliDefaultWorkspace(agentId) {
+    return path.join(this.openclawHome, `workspace-${agentId}`);
+  }
+
+  _exec(args) {
+    console.log(`[AGENT] exec: ${this.openclawBin} ${args.join(' ')}`);
+    return execFileAsync(this.openclawBin, args, {
+      timeout: EXEC_TIMEOUT,
+      env: this.execEnv,
+    });
   }
 
   /**
-   * Create a new agent via `openclaw agents add`, then verify that
-   * the workspace path recorded in openclaw.json is correct.
-   * Pre-creates the workspace directory so it exists regardless of
-   * whether the CLI honours the --workspace flag.
+   * Create a new agent.
+   *
+   * 1. Run `openclaw agents add` with --workspace pointing to WORKSPACE_BASE
+   * 2. If CLI also created a default workspace-{agentId} dir, move its
+   *    bootstrap content into the target and remove the default dir
+   * 3. Patch openclaw.json to ensure the workspace field is correct
    */
   async createAgent(agentId) {
-    const workspacePath = path.resolve(this.workspaceBase, agentId);
+    const targetPath = path.resolve(this.workspaceBase, agentId);
+    const cliDefaultPath = this._cliDefaultWorkspace(agentId);
 
-    await fs.ensureDir(workspacePath);
-
-    const args = [
-      'agents', 'add', agentId,
-      '--workspace', workspacePath
-    ];
+    const args = ['agents', 'add', agentId, '--workspace', targetPath];
 
     let created = true;
     try {
-      const { stdout } = await execFileAsync('openclaw', args, { timeout: EXEC_TIMEOUT });
+      const { stdout } = await this._exec(args);
       console.log(`[AGENT] Created agent "${agentId}": ${stdout.trim()}`);
     } catch (error) {
       const msg = (error.stderr || error.message || '').toLowerCase();
@@ -56,26 +78,42 @@ class AgentManager {
       }
     }
 
+    // Safety: if the CLI also created the default workspace-{agentId} dir,
+    // merge any bootstrap files into the target and remove the default.
+    if (cliDefaultPath !== targetPath && await fs.pathExists(cliDefaultPath)) {
+      await fs.ensureDir(targetPath);
+      const entries = await fs.readdir(cliDefaultPath);
+      for (const entry of entries) {
+        const src = path.join(cliDefaultPath, entry);
+        const dst = path.join(targetPath, entry);
+        if (!(await fs.pathExists(dst))) {
+          await fs.move(src, dst);
+        }
+      }
+      await fs.remove(cliDefaultPath);
+      console.log(`[AGENT] Merged default workspace into target: ${cliDefaultPath} -> ${targetPath}`);
+    }
+
     try {
-      await this.config.upsertAgent(agentId, { workspace: workspacePath });
-      console.log(`[AGENT] Verified workspace path for "${agentId}": ${workspacePath}`);
+      await this.config.upsertAgent(agentId, { workspace: targetPath });
+      console.log(`[AGENT] Config workspace verified for "${agentId}": ${targetPath}`);
     } catch (err) {
-      console.error(`[AGENT] Failed to verify config for "${agentId}":`, err.message);
+      console.error(`[AGENT] Failed to update config for "${agentId}":`, err.message);
     }
 
     return { created, agentId, existed: !created };
   }
 
   /**
-   * Delete an agent via `openclaw agents delete`, then ensure
-   * the entry is removed from openclaw.json and clean up any
-   * leftover state directories.
+   * Delete an agent.
+   *
+   * 1. Run `openclaw agents delete` (best-effort)
+   * 2. Remove the agent from openclaw.json if CLI didn't clean it up
+   * 3. Remove leftover CLI state dirs and default workspace dir
    */
   async deleteAgent(agentId) {
-    const args = ['agents', 'delete', agentId, '--force'];
-
     try {
-      const { stdout } = await execFileAsync('openclaw', args, { timeout: EXEC_TIMEOUT });
+      const { stdout } = await this._exec(['agents', 'delete', agentId, '--force']);
       console.log(`[AGENT] CLI deleted agent "${agentId}": ${stdout.trim()}`);
     } catch (error) {
       console.error(`[AGENT] CLI delete for "${agentId}" failed (continuing cleanup):`, error.stderr || error.message);
@@ -90,14 +128,20 @@ class AgentManager {
       console.error(`[AGENT] Failed to clean config for "${agentId}":`, err.message);
     }
 
-    try {
-      const stateDir = this.config.agentStateDir(agentId);
-      if (await fs.pathExists(stateDir)) {
-        await fs.remove(stateDir);
-        console.log(`[AGENT] Removed state dir: ${stateDir}`);
+    const dirsToClean = [
+      this.config.agentStateDir(agentId),
+      this._cliDefaultWorkspace(agentId),
+    ];
+
+    for (const dir of dirsToClean) {
+      try {
+        if (await fs.pathExists(dir)) {
+          await fs.remove(dir);
+          console.log(`[AGENT] Removed leftover dir: ${dir}`);
+        }
+      } catch (err) {
+        console.error(`[AGENT] Failed to remove ${dir}:`, err.message);
       }
-    } catch (err) {
-      console.error(`[AGENT] Failed to remove state dir for "${agentId}":`, err.message);
     }
 
     return true;
@@ -107,10 +151,8 @@ class AgentManager {
    * List all agents via `openclaw agents list`.
    */
   async listAgents() {
-    const args = ['agents', 'list'];
-
     try {
-      const { stdout } = await execFileAsync('openclaw', args, { timeout: EXEC_TIMEOUT });
+      const { stdout } = await this._exec(['agents', 'list']);
       return stdout.trim();
     } catch (error) {
       console.error('[AGENT] Failed to list agents:', error.stderr || error.message);

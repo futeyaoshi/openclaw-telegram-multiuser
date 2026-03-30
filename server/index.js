@@ -42,7 +42,8 @@ class MultiTenantBot {
       gatewayToken: this.config.openclawGatewayToken
     });
     this.agentManager = new AgentManager({
-      workspaceBase: this.config.workspaceBase
+      workspaceBase: this.config.workspaceBase,
+      openclawBin: process.env.OPENCLAW_BIN || 'openclaw',
     });
     this.streamHandler = new StreamHandler();
     this.rateLimiter = new RateLimiter();
