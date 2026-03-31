@@ -1,6 +1,6 @@
 /**
  * OpenClaw Multi-Tenant Telegram Bot
- * 
+ *
  * Architecture:
  * - Single Telegram Bot shared by all users
  * - Each user gets isolated workspace and OpenClaw session
@@ -8,36 +8,52 @@
  * - Tracks token usage per user
  */
 
-const { Telegraf, Markup } = require('telegraf');
-const express = require('express');
+const { Telegraf } = require('telegraf');
 const path = require('path');
-const fs = require('fs-extra');
 const Database = require('./database');
 const WorkspaceManager = require('./workspaceManager');
 const TokenQuotaManager = require('./tokenQuotaManager');
 const OpenClawClient = require('./openclawClient');
+const AgentManager = require('./agentManager');
+const StreamHandler = require('./streamHandler');
+const RateLimiter = require('./rateLimiter');
+const PendingActions = require('./pendingActions');
+const MenuHandler = require('./menuHandler');
+const AdminHandler = require('./adminHandler');
 
 class MultiTenantBot {
   constructor() {
-    // 配置
+    const gatewayUrl = process.env.OPENCLAW_GATEWAY_URL || 'http://localhost:18789';
+    const gatewayToken = process.env.OPENCLAW_GATEWAY_TOKEN || '';
+
     this.config = {
       botToken: process.env.BOT_TOKEN,
-      openclawGateway: process.env.OPENCLAW_GATEWAY || 'http://localhost:3000',
-      openclawApiKey: process.env.OPENCLAW_API_KEY,
+      openclawGatewayUrl: gatewayUrl,
+      openclawGatewayToken: gatewayToken,
       workspaceBase: process.env.WORKSPACE_BASE || path.join(process.env.HOME || '/root', '.openclaw/multiuser-workspaces'),
       dbPath: process.env.DB_PATH || path.join(__dirname, '..', 'data', 'multiuser.db'),
-      adminIds: (process.env.ADMIN_IDS || '').split(',').filter(Boolean).map(Number)
+      adminIds: (process.env.ADMIN_IDS || '').split(',').filter(Boolean).map(Number),
+      enableStreaming: (process.env.ENABLE_STREAMING || 'true').toLowerCase() !== 'false'
     };
 
-    // 初始化组件 (数据库和配额管理器在 start() 中初始化)
     this.bot = new Telegraf(this.config.botToken);
     this.db = new Database(this.config.dbPath);
     this.workspace = new WorkspaceManager(this.config.workspaceBase);
-    this.quota = null; // 在 initialize 后创建
-    this.openclaw = new OpenClawClient(this.config.openclawGateway, this.config.openclawApiKey);
+    this.quota = null;
+    this.openclaw = new OpenClawClient({
+      gatewayUrl: this.config.openclawGatewayUrl,
+      gatewayToken: this.config.openclawGatewayToken
+    });
+    this.agentManager = new AgentManager({
+      workspaceBase: this.config.workspaceBase,
+      openclawBin: process.env.OPENCLAW_BIN || 'openclaw',
+    });
+    this.streamHandler = new StreamHandler();
+    this.rateLimiter = new RateLimiter();
+    this.pendingActions = new PendingActions();
 
-    // 用户会话缓存
-    this.userSessions = new Map();
+    this.menuHandler = null;
+    this.adminHandler = null;
 
     this.setupMiddleware();
     this.setupCommands();
@@ -47,13 +63,11 @@ class MultiTenantBot {
   // ==================== 中间件 ====================
 
   setupMiddleware() {
-    // 用户初始化中间件
     this.bot.use(async (ctx, next) => {
       if (!ctx.from) return next();
 
       const userId = ctx.from.id;
-      
-      // 获取或创建用户
+
       let user = await this.db.getUser(userId);
       if (!user) {
         user = await this.db.createUser({
@@ -63,21 +77,29 @@ class MultiTenantBot {
           lastName: ctx.from.last_name
         });
 
-        // 创建工作空间
-        await this.workspace.create(userId);
-        
-        console.log(`[NEW USER] ${userId} (@${ctx.from.username})`);
+        const agentId = `user_${userId}`;
+        try {
+          await this.agentManager.createAgent(agentId);
+        } catch (err) {
+          console.error(`[AGENT] Failed to provision agent for new user ${userId}:`, err.message);
+        }
+        this.db.setAgentId(userId, agentId);
+
+        console.log(`[NEW USER] ${userId} (@${ctx.from.username}) agent=${agentId}`);
       }
 
-      // 更新最后活跃时间
+      if (user && user.is_banned) {
+        return ctx.reply('❌ 你的账号已被封禁，请联系管理员。');
+      }
+
       await this.db.updateUser(userId, { lastActive: new Date().toISOString() });
 
-      // 检查配额
       const quotaInfo = await this.quota.getQuotaInfo(userId);
+      const agentId = user.agent_id || this.db.getAgentId(userId) || `user_${userId}`;
 
-      // 附加到上下文
       ctx.state.user = user;
       ctx.state.quota = quotaInfo;
+      ctx.state.agentId = agentId;
       ctx.state.workspacePath = this.workspace.getPath(userId);
 
       return next();
@@ -87,31 +109,17 @@ class MultiTenantBot {
   // ==================== 命令 ====================
 
   setupCommands() {
-    // /start - 欢迎
+    // /start — main menu
     this.bot.command('start', async (ctx) => {
-      const user = ctx.state.user;
-      const quota = ctx.state.quota;
-
-      await ctx.reply(
-        `🚀 *欢迎使用 OpenClaw 分身！*\n\n` +
-        `👤 用户ID: \`${ctx.from.id}\`\n` +
-        `💰 Token 配额: ${this.formatNumber(quota.remaining)} / ${this.formatNumber(quota.total)}\n\n` +
-        `✨ *功能特点：*\n` +
-        `• 📁 独立工作空间 - 你的数据完全隔离\n` +
-        `• 🔒 隐私保护 - 只有你能访问你的对话\n` +
-        `• 🤖 AI 助手 - 智能对话、代码、分析\n` +
-        `• 🛠️ 技能系统 - 可安装各种扩展技能\n\n` +
-        `📝 *常用命令：*\n` +
-        `/status - 查看状态和配额\n` +
-        `/skills - 管理技能\n` +
-        `/reset - 重置工作空间\n` +
-        `/help - 帮助信息\n\n` +
-        `直接发送消息即可开始对话！`,
-        { parse_mode: 'Markdown' }
-      );
+      await this.menuHandler.renderMainMenu(ctx, 'send');
     });
 
-    // /status - 状态
+    // /menu — show main menu again
+    this.bot.command('menu', async (ctx) => {
+      await this.menuHandler.renderMainMenu(ctx, 'send');
+    });
+
+    // /status — quick text status (also available via menu)
     this.bot.command('status', async (ctx) => {
       const user = ctx.state.user;
       const quota = ctx.state.quota;
@@ -120,32 +128,33 @@ class MultiTenantBot {
       await ctx.reply(
         `📊 *你的状态*\n\n` +
         `👤 用户ID: \`${ctx.from.id}\`\n` +
-        `📅 注册时间: ${new Date(user.createdAt).toLocaleDateString('zh-CN')}\n` +
-        `⏰ 最后活跃: ${new Date(user.lastActive).toLocaleString('zh-CN')}\n\n` +
+        `📅 注册时间: ${new Date(user.created_at).toLocaleDateString('zh-CN')}\n` +
+        `⏰ 最后活跃: ${new Date(user.last_active).toLocaleString('zh-CN')}\n\n` +
         `📁 *工作空间*\n` +
         `• 路径: \`${workspace.shortPath}\`\n` +
         `• 大小: ${workspace.size}\n` +
         `• 文件数: ${workspace.fileCount}\n\n` +
         `💰 *Token 配额*\n` +
+        `• 等级: ${quota.tier}\n` +
         `• 总量: ${this.formatNumber(quota.total)}\n` +
         `• 已用: ${this.formatNumber(quota.used)}\n` +
         `• 剩余: ${this.formatNumber(quota.remaining)}\n` +
         `• 今日: ${this.formatNumber(quota.dailyUsed)} / ${this.formatNumber(quota.dailyLimit)}\n\n` +
         `📝 *消息统计*\n` +
-        `• 总消息数: ${user.messageCount || 0}\n` +
-        `• 会话数: ${user.sessionCount || 0}`,
+        `• 总消息数: ${user.message_count || 0}\n` +
+        `• 会话数: ${user.session_count || 0}`,
         { parse_mode: 'Markdown' }
       );
     });
 
-    // /skills - 技能管理
+    // /skills — quick text view
     this.bot.command('skills', async (ctx) => {
       const workspace = await this.workspace.getInfo(ctx.from.id);
-      
+
       await ctx.reply(
         `🛠️ *技能管理*\n\n` +
         `当前已安装技能:\n` +
-        (workspace.skills.length > 0 
+        (workspace.skills.length > 0
           ? workspace.skills.map(s => `• ${s}`).join('\n')
           : '• 无（发送技能名称安装）') +
         `\n\n` +
@@ -160,7 +169,20 @@ class MultiTenantBot {
       );
     });
 
-    // /reset - 重置工作空间
+    // /newsession — new conversation session
+    this.bot.command('newsession', async (ctx) => {
+      const userId = ctx.from.id;
+      const user = this.db.getUser(userId);
+      const newCount = (user.session_count || 0) + 1;
+      this.db.updateUser(userId, { sessionCount: newCount });
+
+      await ctx.reply(
+        `✅ 新会话已创建！（Session #${newCount}）\n\n` +
+        `你的工作空间和技能不受影响。\n直接发送消息开始新对话。`
+      );
+    });
+
+    // /reset — reset workspace (confirmation via menu callback)
     this.bot.command('reset', async (ctx) => {
       await ctx.reply(
         '⚠️ *确认重置*\n\n这将清除所有数据，包括：\n• 对话历史\n• 已安装技能\n• 自定义配置\n\n确定要重置吗？',
@@ -168,30 +190,33 @@ class MultiTenantBot {
           parse_mode: 'Markdown',
           reply_markup: {
             inline_keyboard: [
-              [{ text: '✅ 确认重置', callback_data: 'confirm_reset' }],
-              [{ text: '❌ 取消', callback_data: 'cancel_reset' }]
+              [
+                { text: '✅ 确认重置', callback_data: 'reset:confirm' },
+                { text: '❌ 取消', callback_data: 'menu:main' }
+              ]
             ]
           }
         }
       );
     });
 
-    // /help - 帮助
+    // /help — help text
     this.bot.command('help', async (ctx) => {
       await ctx.reply(
         `❓ *帮助中心*\n\n` +
         `*基础命令：*\n` +
-        `/start - 开始使用\n` +
+        `/start - 主菜单\n` +
         `/status - 查看状态\n` +
         `/skills - 技能管理\n` +
+        `/newsession - 新建会话\n` +
         `/reset - 重置工作空间\n` +
         `/help - 显示帮助\n\n` +
         `*高级功能：*\n` +
-        `• 发送文件 - AI 可以分析和处理\n` +
-        `• 代码块 - AI 可以编写和解释代码\n` +
-        `• 链接 - AI 可以获取网页内容\n\n` +
+        `• 发送图片 - AI 可以识别和分析\n` +
+        `• 发送文件 - AI 可以读取和处理\n` +
+        `• 代码问题 - AI 可以编写和解释代码\n\n` +
         `*配额说明：*\n` +
-        `• 免费用户: 10K/天, 100K 总量\n` +
+        `• 免费用户: 100K/天, 100K 总量\n` +
         `• 升级配额请联系管理员\n\n` +
         `*隐私说明：*\n` +
         `• 每个用户的数据完全隔离\n` +
@@ -201,111 +226,229 @@ class MultiTenantBot {
       );
     });
 
-    // /admin - 管理员命令
+    // /admin — admin dashboard (inline menu)
     this.bot.command('admin', async (ctx) => {
       if (!this.config.adminIds.includes(ctx.from.id)) {
         return ctx.reply('❌ 无权限');
       }
+      await this.adminHandler.renderDashboard(ctx, 'send');
+    });
 
-      const stats = await this.db.getGlobalStats();
+    // Legacy text admin commands kept for quick access
+    this.bot.command('admin_quota', async (ctx) => {
+      if (!this.config.adminIds.includes(ctx.from.id)) {
+        return ctx.reply('❌ 无权限');
+      }
+
+      const args = (ctx.message.text || '').split(/\s+/).slice(1);
+      if (args.length < 2) {
+        return ctx.reply('用法: /admin\\_quota <user\\_id> <amount>');
+      }
+
+      const targetId = parseInt(args[0], 10);
+      const amount = parseInt(args[1], 10);
+      if (isNaN(targetId) || isNaN(amount) || amount <= 0) {
+        return ctx.reply('❌ 参数无效。user\\_id 和 amount 必须为正整数。');
+      }
+
+      const targetUser = await this.db.getUser(targetId);
+      if (!targetUser) {
+        return ctx.reply(`❌ 用户 ${targetId} 不存在`);
+      }
+
+      const newQuota = await this.quota.addQuota(targetId, amount);
+      await ctx.reply(
+        `✅ 已为用户 ${targetId} 增加 ${this.formatNumber(amount)} Token 配额\n` +
+        `当前剩余: ${this.formatNumber(newQuota.remaining)}`,
+      );
+    });
+
+    this.bot.command('admin_ban', async (ctx) => {
+      if (!this.config.adminIds.includes(ctx.from.id)) {
+        return ctx.reply('❌ 无权限');
+      }
+
+      const args = (ctx.message.text || '').split(/\s+/).slice(1);
+      if (args.length < 1) {
+        return ctx.reply('用法: /admin\\_ban <user\\_id>');
+      }
+
+      const targetId = parseInt(args[0], 10);
+      if (isNaN(targetId)) {
+        return ctx.reply('❌ user\\_id 必须为整数');
+      }
+
+      const targetUser = await this.db.getUser(targetId);
+      if (!targetUser) {
+        return ctx.reply(`❌ 用户 ${targetId} 不存在`);
+      }
+
+      if (targetUser.is_banned) {
+        await this.db.unbanUser(targetId);
+        await ctx.reply(`✅ 用户 ${targetId} 已解封`);
+      } else {
+        await this.db.banUser(targetId);
+        await ctx.reply(`✅ 用户 ${targetId} 已封禁`);
+      }
+    });
+
+    this.bot.command('admin_info', async (ctx) => {
+      if (!this.config.adminIds.includes(ctx.from.id)) {
+        return ctx.reply('❌ 无权限');
+      }
+
+      const args = (ctx.message.text || '').split(/\s+/).slice(1);
+      if (args.length < 1) {
+        return ctx.reply('用法: /admin\\_info <user\\_id>');
+      }
+
+      const targetId = parseInt(args[0], 10);
+      if (isNaN(targetId)) {
+        return ctx.reply('❌ user\\_id 必须为整数');
+      }
+
+      const details = await this.db.getUserDetails(targetId);
+      if (!details) {
+        return ctx.reply(`❌ 用户 ${targetId} 不存在`);
+      }
+
+      const { user, quota, recentUsage, installedSkills } = details;
+      const last7days = recentUsage.slice(0, 7);
+      const recentTokens = last7days.reduce((sum, r) => sum + (r.tokens_used || 0), 0);
 
       await ctx.reply(
-        `🔧 *管理员面板*\n\n` +
-        `👥 *用户统计*\n` +
-        `• 总用户数: ${stats.totalUsers}\n` +
-        `• 活跃用户(7天): ${stats.activeUsers}\n` +
-        `• 今日活跃: ${stats.todayActive}\n\n` +
-        `📊 *使用统计*\n` +
-        `• 总消息数: ${this.formatNumber(stats.totalMessages)}\n` +
-        `• 总Token消耗: ${this.formatNumber(stats.totalTokens)}\n` +
-        `• 今日消息: ${this.formatNumber(stats.todayMessages)}\n\n` +
-        `*管理员命令：*\n` +
-        `/admin_quota <user_id> <amount> - 增加配额\n` +
-        `/admin_ban <user_id> - 封禁用户\n` +
-        `/admin_info <user_id> - 查看用户详情`,
+        `👤 *用户详情: ${targetId}*\n\n` +
+        `用户名: @${user.username || '无'}\n` +
+        `姓名: ${user.first_name || ''} ${user.last_name || ''}\n` +
+        `等级: ${user.tier}\n` +
+        `状态: ${user.is_banned ? '🚫 已封禁' : '✅ 正常'}\n` +
+        `注册时间: ${user.created_at}\n` +
+        `最后活跃: ${user.last_active}\n` +
+        `消息数: ${user.message_count}\n\n` +
+        `💰 *配额*\n` +
+        `总量: ${this.formatNumber(quota?.total_quota || 0)}\n` +
+        `已用: ${this.formatNumber(quota?.used_quota || 0)}\n` +
+        `今日: ${this.formatNumber(quota?.daily_used || 0)} / ${this.formatNumber(quota?.daily_limit || 0)}\n\n` +
+        `📊 *近7天 Token*: ${this.formatNumber(recentTokens)}\n` +
+        `🛠️ *技能*: ${installedSkills.length > 0 ? installedSkills.join(', ') : '无'}`,
         { parse_mode: 'Markdown' }
       );
     });
 
-    // 处理普通消息
+    // ==================== 普通消息 ====================
     this.bot.on('message', async (ctx) => {
-      // 跳过非文本消息的简单处理
-      if (!ctx.message.text) {
-        return ctx.reply('⚠️ 暂不支持处理此类型消息，请发送文本。');
-      }
-
       const userId = ctx.from.id;
       const text = ctx.message.text;
 
-      // 检查配额
-      if (ctx.state.quota.remaining <= 0) {
-        return ctx.reply('❌ 你的 Token 配额已用完，请联系管理员充值。');
+      // Check pending admin actions first
+      if (this.adminHandler && await this.adminHandler.handlePendingAction(ctx)) {
+        return;
       }
 
-      // 检查是否是安装技能命令
-      if (text.toLowerCase().startsWith('install skill ')) {
+      if (text && text.toLowerCase().startsWith('install skill ')) {
         const skillName = text.slice(14).trim();
         return this.handleSkillInstall(ctx, skillName);
       }
 
-      // 发送"正在处理"提示
-      const processingMsg = await ctx.reply('🤖 正在处理中...');
+      const input = await this.buildInput(ctx);
+      if (input === null) {
+        return ctx.reply('⚠️ 暂不支持处理此类型消息，请发送文本、图片或文档。');
+      }
 
-      try {
-        // 发送到 OpenClaw 处理
-        const response = await this.openclaw.chat(userId, text, {
-          workspacePath: ctx.state.workspacePath,
-          user: ctx.state.user
-        });
+      const rateCheck = this.rateLimiter.canProcess(userId);
+      if (!rateCheck.ok) {
+        return ctx.reply(rateCheck.reason);
+      }
 
-        // 删除处理提示
-        await ctx.telegram.deleteMessage(ctx.chat.id, processingMsg.message_id).catch(() => {});
+      if (ctx.state.quota.remaining <= 0) {
+        return ctx.reply('❌ 你的 Token 配额已用完，请联系管理员充值。');
+      }
 
-        // 记录使用量
-        await this.quota.consumeTokens(userId, response.tokensUsed || 0);
-        await this.db.incrementMessageCount(userId);
-
-        // 发送回复
-        if (response.text) {
-          // 长消息分段发送
-          await this.sendLongMessage(ctx, response.text);
-        }
-
-      } catch (error) {
-        console.error(`[ERROR] User ${userId}:`, error.message);
-        
-        await ctx.telegram.deleteMessage(ctx.chat.id, processingMsg.message_id).catch(() => {});
-        
-        await ctx.reply(
-          `❌ 处理失败: ${error.message}\n\n` +
-          `请稍后重试，如果问题持续请联系管理员。`
+      const inputLength = typeof input === 'string' ? input.length : JSON.stringify(input).length;
+      const estimatedTokens = Math.ceil(inputLength / 2) + 500;
+      const quotaCheck = await this.quota.hasEnoughQuota(userId, estimatedTokens);
+      if (!quotaCheck.ok) {
+        const remaining = quotaCheck.totalOk ? quotaCheck.dailyRemaining : quotaCheck.remaining;
+        return ctx.reply(
+          `❌ 配额不足\n\n` +
+          `预计需要: ~${this.formatNumber(estimatedTokens)} tokens\n` +
+          `当前剩余: ${this.formatNumber(remaining)} tokens\n\n` +
+          `请联系管理员增加配额。`
         );
+      }
+
+      const agentId = ctx.state.agentId;
+      const user = ctx.state.user;
+      const sessionKey = `agent:${agentId}:${user.session_count || 0}`;
+
+      this.rateLimiter.startRequest(userId);
+
+      if (this.config.enableStreaming) {
+        await ctx.sendChatAction('typing');
+
+        try {
+          const stream = this.openclaw.chatStream(agentId, sessionKey, input);
+          const { fullText, usage } = await this.streamHandler.handleStream(ctx, stream);
+
+          let tokensUsed = usage?.total_tokens || 0;
+          if (!tokensUsed) {
+            tokensUsed = Math.ceil((inputLength + (fullText || '').length) / 2);
+          }
+          await this.quota.consumeTokens(userId, tokensUsed);
+          await this.db.incrementMessageCount(userId);
+
+          const inputSummary = typeof input === 'string' ? input : (input.find(i => i.text)?.text || '[media]');
+          this.db.recordMessage(userId, 'user', inputSummary, 0, null, sessionKey);
+          this.db.recordMessage(userId, 'assistant', fullText, tokensUsed, 'openclaw', sessionKey);
+
+        } catch (error) {
+          console.error(`[ERROR] User ${userId} (stream):`, error.message);
+          await ctx.reply(
+            `❌ 处理失败: ${error.message}\n\n` +
+            `请稍后重试，如果问题持续请联系管理员。`
+          );
+        } finally {
+          this.rateLimiter.endRequest(userId);
+        }
+      } else {
+        const processingMsg = await ctx.reply('🤖 正在处理中...');
+
+        try {
+          const response = await this.openclaw.chat(agentId, sessionKey, input);
+          await ctx.telegram.deleteMessage(ctx.chat.id, processingMsg.message_id).catch(() => {});
+
+          let tokensUsed = response.tokensUsed || 0;
+          if (!tokensUsed) {
+            tokensUsed = Math.ceil((inputLength + (response.text || '').length) / 2);
+          }
+          await this.quota.consumeTokens(userId, tokensUsed);
+          await this.db.incrementMessageCount(userId);
+
+          const inputSummary = typeof input === 'string' ? input : (input.find(i => i.text)?.text || '[media]');
+          this.db.recordMessage(userId, 'user', inputSummary, 0, null, sessionKey);
+          this.db.recordMessage(userId, 'assistant', response.text, tokensUsed, response.model, sessionKey);
+
+          if (response.text) {
+            await this.sendLongMessage(ctx, response.text);
+          }
+
+        } catch (error) {
+          console.error(`[ERROR] User ${userId}:`, error.message);
+          await ctx.telegram.deleteMessage(ctx.chat.id, processingMsg.message_id).catch(() => {});
+          await ctx.reply(
+            `❌ 处理失败: ${error.message}\n\n` +
+            `请稍后重试，如果问题持续请联系管理员。`
+          );
+        } finally {
+          this.rateLimiter.endRequest(userId);
+        }
       }
     });
   }
 
-  // ==================== 回调处理 ====================
+  // ==================== 错误处理 ====================
 
   setupErrorHandling() {
-    // 确认重置
-    this.bot.action('confirm_reset', async (ctx) => {
-      await ctx.answerCbQuery();
-      const userId = ctx.from.id;
-
-      // 重置工作空间
-      await this.workspace.reset(userId);
-      await this.db.clearHistory(userId);
-
-      await ctx.editMessageText('✅ 工作空间已重置完成！');
-    });
-
-    // 取消重置
-    this.bot.action('cancel_reset', async (ctx) => {
-      await ctx.answerCbQuery();
-      await ctx.editMessageText('❌ 已取消重置');
-    });
-
-    // 全局错误处理
     this.bot.catch((err, ctx) => {
       console.error(`[BOT ERROR]`, err);
       ctx.reply('❌ 系统错误，请稍后重试').catch(() => {});
@@ -314,36 +457,83 @@ class MultiTenantBot {
 
   // ==================== 辅助方法 ====================
 
-  async handleSkillInstall(ctx, skillName) {
-    const userId = ctx.from.id;
-    const workspacePath = ctx.state.workspacePath;
+  async buildInput(ctx) {
+    const msg = ctx.message;
 
-    try {
-      // 调用 OpenClaw 安装技能
-      await this.openclaw.installSkill(userId, skillName, workspacePath);
-      
-      await ctx.reply(`✅ 技能 \`${skillName}\` 安装成功！`, { parse_mode: 'Markdown' });
-    } catch (error) {
-      await ctx.reply(`❌ 技能安装失败: ${error.message}`);
+    if (msg.text) {
+      return msg.text;
     }
+
+    if (msg.photo) {
+      const photo = msg.photo[msg.photo.length - 1];
+      const fileLink = await ctx.telegram.getFileLink(photo.file_id);
+      const items = [
+        { type: 'input_image', image_url: fileLink.href }
+      ];
+      if (msg.caption) {
+        items.push({ type: 'input_text', text: msg.caption });
+      }
+      return items;
+    }
+
+    if (msg.document) {
+      const mime = msg.document.mime_type || '';
+      const supportedMimes = [
+        'text/plain', 'text/markdown', 'text/html', 'text/csv',
+        'application/json', 'application/pdf'
+      ];
+      const isSupported = supportedMimes.includes(mime) || mime.startsWith('image/');
+      if (!isSupported) {
+        return null;
+      }
+
+      const fileLink = await ctx.telegram.getFileLink(msg.document.file_id);
+      const filename = msg.document.file_name || 'file';
+
+      if (mime.startsWith('image/')) {
+        const items = [
+          { type: 'input_image', image_url: fileLink.href }
+        ];
+        if (msg.caption) {
+          items.push({ type: 'input_text', text: msg.caption });
+        }
+        return items;
+      }
+
+      const items = [
+        { type: 'input_file', filename, file_url: fileLink.href }
+      ];
+      if (msg.caption) {
+        items.push({ type: 'input_text', text: msg.caption });
+      }
+      return items;
+    }
+
+    return null;
+  }
+
+  async handleSkillInstall(ctx, skillName) {
+    await ctx.reply(`⚠️ 技能安装功能正在迁移中，请稍后再试。`);
   }
 
   async sendLongMessage(ctx, text, maxLength = 4000) {
     if (text.length <= maxLength) {
-      return ctx.reply(text, { parse_mode: 'Markdown' });
+      try {
+        return await ctx.reply(text, { parse_mode: 'Markdown' });
+      } catch (e) {
+        return await ctx.reply(text);
+      }
     }
 
-    // 分段发送
     const parts = [];
     let remaining = text;
-    
+
     while (remaining.length > 0) {
       if (remaining.length <= maxLength) {
         parts.push(remaining);
         break;
       }
 
-      // 找到合适的分割点
       let splitIndex = remaining.lastIndexOf('\n\n', maxLength);
       if (splitIndex === -1 || splitIndex < maxLength / 2) {
         splitIndex = remaining.lastIndexOf('. ', maxLength);
@@ -359,41 +549,104 @@ class MultiTenantBot {
     }
 
     for (const part of parts) {
-      await ctx.reply(part, { parse_mode: 'Markdown' });
+      try {
+        await ctx.reply(part, { parse_mode: 'Markdown' });
+      } catch (e) {
+        await ctx.reply(part);
+      }
     }
   }
 
   formatNumber(num) {
+    if (num === Infinity) return '无限';
     if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
     if (num >= 1000) return (num / 1000).toFixed(1) + 'K';
     return num.toString();
   }
 
+  // ==================== 注册命令菜单 ====================
+
+  async registerBotCommands() {
+    const userCommands = [
+      { command: 'start', description: '主菜单' },
+      { command: 'status', description: '查看状态和配额' },
+      { command: 'skills', description: '技能管理' },
+      { command: 'newsession', description: '新建会话' },
+      { command: 'reset', description: '重置工作空间' },
+      { command: 'help', description: '帮助' },
+    ];
+
+    const adminCommands = [
+      ...userCommands,
+      { command: 'admin', description: '管理员面板' },
+    ];
+
+    try {
+      // Register command list (shown when user types "/")
+      await this.bot.telegram.setMyCommands(userCommands);
+
+      for (const adminId of this.config.adminIds) {
+        await this.bot.telegram.setMyCommands(adminCommands, {
+          scope: { type: 'chat', chat_id: adminId },
+        });
+      }
+
+      // Activate the menu button (bottom-left icon) to show the command list
+      await this.bot.telegram.setChatMenuButton({
+        menuButton: { type: 'commands' },
+      });
+
+      console.log('[BOT] Command menus and menu button registered');
+    } catch (err) {
+      console.error('[BOT] Failed to register commands:', err.message);
+    }
+  }
+
   // ==================== 启动 ====================
 
   async start() {
-    // 初始化数据库
     await this.db.initialize();
 
-    // 初始化配额管理器 (需要数据库先初始化)
     this.quota = new TokenQuotaManager(this.db);
 
-    // 初始化工作空间管理器
+    // Now that quota is ready, create handlers that depend on it
+    this.menuHandler = new MenuHandler({
+      bot: this.bot,
+      db: this.db,
+      quota: this.quota,
+      workspace: this.workspace,
+    });
+
+    this.adminHandler = new AdminHandler({
+      bot: this.bot,
+      db: this.db,
+      quota: this.quota,
+      workspace: this.workspace,
+      agentManager: this.agentManager,
+      config: this.config,
+      pendingActions: this.pendingActions,
+    });
+
     await this.workspace.initialize();
 
     console.log('🤖 Multi-tenant Telegram Bot starting...');
     console.log(`📁 Workspace base: ${this.config.workspaceBase}`);
-    console.log(`🔗 OpenClaw gateway: ${this.config.openclawGateway}`);
+    console.log(`🔗 OpenClaw gateway: ${this.config.openclawGatewayUrl}`);
+    console.log(`📡 Streaming: ${this.config.enableStreaming ? 'enabled' : 'disabled'}`);
+    console.log(`👮 Admins: ${this.config.adminIds.length > 0 ? this.config.adminIds.join(', ') : 'none'}`);
 
-    // 启动 bot (这个会阻塞，保持长轮询)
     await this.bot.launch();
+    await this.registerBotCommands();
+
+    process.once('SIGINT', () => this.bot.stop('SIGINT'));
+    process.once('SIGTERM', () => this.bot.stop('SIGTERM'));
   }
 }
 
 // 启动
 async function main() {
   require('dotenv').config();
-  
+
   const bot = new MultiTenantBot();
   await bot.start();
 }

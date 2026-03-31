@@ -13,6 +13,7 @@ require('dotenv').config();
 const Database = require('../server/database');
 const TokenQuotaManager = require('../server/tokenQuotaManager');
 const WorkspaceManager = require('../server/workspaceManager');
+const AgentManager = require('../server/agentManager');
 
 const dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'multiuser.db');
 const workspaceBase = process.env.WORKSPACE_BASE || path.join(process.env.HOME, '.openclaw/multiuser-workspaces');
@@ -20,6 +21,7 @@ const workspaceBase = process.env.WORKSPACE_BASE || path.join(process.env.HOME, 
 const db = new Database(dbPath);
 const quota = new TokenQuotaManager(db);
 const workspace = new WorkspaceManager(workspaceBase);
+const agentManager = new AgentManager({ workspaceBase });
 
 const rl = readline.createInterface({
   input: process.stdin,
@@ -45,6 +47,7 @@ async function main() {
     console.log('5. 封禁/解封用户');
     console.log('6. 查看全局统计');
     console.log('7. 重置用户数据');
+    console.log('8. 删除用户');
     console.log('0. 退出');
 
     const choice = await prompt('\n选择操作: ');
@@ -70,6 +73,9 @@ async function main() {
         break;
       case '7':
         await resetUser();
+        break;
+      case '8':
+        await deleteUser();
         break;
       case '0':
         console.log('👋 再见！');
@@ -184,6 +190,35 @@ async function resetUser() {
   await workspace.reset(parseInt(userId));
   db.clearHistory(parseInt(userId));
   console.log('✅ 用户数据已重置');
+}
+
+async function deleteUser() {
+  const userId = await prompt('输入用户 ID: ');
+  const id = parseInt(userId);
+  const user = db.getUser(id);
+
+  if (!user) {
+    console.log('❌ 用户不存在');
+    return;
+  }
+
+  console.log(`\n⚠️  即将删除用户: ${user.username || 'N/A'} (ID: ${id})`);
+  console.log('此操作将永久删除该用户的所有数据（数据库记录 + 工作空间 + OpenClaw Agent），不可恢复！');
+  const confirm = await prompt('确认删除? 请输入 "DELETE" 确认: ');
+
+  if (confirm !== 'DELETE') {
+    console.log('❌ 已取消');
+    return;
+  }
+
+  const agentId = user.agent_id || `user_${id}`;
+
+  await agentManager.deleteAgent(agentId);
+  console.log(`  ✓ OpenClaw Agent "${agentId}" 已删除 (CLI + config + state)`);
+
+  await workspace.delete(id);
+  db.deleteUser(id);
+  console.log('✅ 用户已彻底删除');
 }
 
 main().catch(err => {
