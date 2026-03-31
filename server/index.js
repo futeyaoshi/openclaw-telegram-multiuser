@@ -593,7 +593,7 @@ class MultiTenantBot {
 
       // Activate the menu button (bottom-left icon) to show the command list
       await this.bot.telegram.setChatMenuButton({
-        menu_button: { type: 'commands' },
+        menuButton: { type: 'commands' },
       });
 
       console.log('[BOT] Command menus and menu button registered');
