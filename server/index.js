@@ -582,6 +582,7 @@ class MultiTenantBot {
     ];
 
     try {
+      // Register command list (shown when user types "/")
       await this.bot.telegram.setMyCommands(userCommands);
 
       for (const adminId of this.config.adminIds) {
@@ -590,7 +591,12 @@ class MultiTenantBot {
         });
       }
 
-      console.log('[BOT] Command menus registered');
+      // Activate the menu button (bottom-left icon) to show the command list
+      await this.bot.telegram.setChatMenuButton({
+        menu_button: { type: 'commands' },
+      });
+
+      console.log('[BOT] Command menus and menu button registered');
     } catch (err) {
       console.error('[BOT] Failed to register commands:', err.message);
     }
