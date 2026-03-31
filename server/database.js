@@ -288,6 +288,43 @@ class DatabaseManager {
     `).run(telegramId);
   }
 
+  // ==================== 用户列表 / 搜索 ====================
+
+  getUserCount() {
+    return this.db.prepare('SELECT COUNT(*) as count FROM users').get().count;
+  }
+
+  getUsers(offset = 0, limit = 10) {
+    return this.db.prepare(`
+      SELECT u.*, q.total_quota, q.used_quota, q.daily_used, q.daily_limit
+      FROM users u
+      LEFT JOIN quotas q ON u.telegram_id = q.telegram_id
+      ORDER BY u.last_active DESC
+      LIMIT ? OFFSET ?
+    `).all(limit, offset);
+  }
+
+  getAllActiveUsers() {
+    return this.db.prepare(`
+      SELECT telegram_id FROM users WHERE is_banned = 0
+    `).all().map(r => r.telegram_id);
+  }
+
+  searchUser(query) {
+    const numericId = parseInt(query, 10);
+    if (!isNaN(numericId)) {
+      const user = this.getUser(numericId);
+      return user ? [user] : [];
+    }
+    const pattern = `%${query.replace(/^@/, '')}%`;
+    return this.db.prepare(`
+      SELECT * FROM users
+      WHERE username LIKE ? OR first_name LIKE ? OR last_name LIKE ?
+      ORDER BY last_active DESC
+      LIMIT 20
+    `).all(pattern, pattern, pattern);
+  }
+
   // ==================== 统计 ====================
 
   getGlobalStats() {
