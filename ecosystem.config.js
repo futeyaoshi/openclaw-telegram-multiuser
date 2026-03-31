@@ -19,8 +19,8 @@ module.exports = {
       watch: false,
       env: {
         ...envConfig,
-        HOME: process.env.HOME || '/root',
-        PATH: process.env.PATH,
+        HOME: '/root',
+        PATH: '/root/.local/bin:/root/.local/share/pnpm:/root/.nvm/versions/node/v22.22.2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       },
       error_file: 'data/pm2-error.log',
       out_file: 'data/pm2-out.log',
